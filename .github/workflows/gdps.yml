@@ -1,0 +1,270 @@
+name: GDPS 6 Hour Server (GMDPrivateServer + cloudflared)
+
+# Jalanin manual dari tab "Actions" -> pilih workflow ini -> "Run workflow".
+# Server bakal hidup kurang lebih 6 jam (batas maksimum job runner GitHub Actions),
+# terus otomatis mati. Mau lanjut lagi? Run workflow lagi aja.
+#
+# FITUR BARU: database MySQL (akun, level, dll) di-backup berkala ke
+# data/database.sql di repo ini sendiri, dan di-commit+push otomatis.
+# Run berikutnya bakal mulai dari data/database.sql itu kalau ada,
+# jadi akun yang udah register gak ilang.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_secret:
+        description: "Kode rahasia buat halaman upload musik (boleh dikosongin = pakai default 'ganti-aku')"
+        required: false
+        default: "ganti-aku"
+
+permissions:
+  contents: write
+
+# Biar gak ada 2 run bareng rebutan nulis data/database.sql ke repo yang sama.
+concurrency:
+  group: gdps-database
+  cancel-in-progress: false
+
+# Hard cap di GitHub Actions itu 360 menit (6 jam) buat runner publik/standar.
+jobs:
+  gdps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ""
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: geometrydash
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout kit (musicupload.php, data/database.sql, dll)
+        uses: actions/checkout@v4
+
+      - name: Setup Git identity (buat commit backup database)
+        run: |
+          mkdir -p data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: mysqli, pdo_mysql, curl, mbstring, gd, zip, json
+          coverage: none
+
+      - name: Clone GMDprivateServer (copy repo asli)
+        run: |
+          git clone --depth 1 https://github.com/Cvolton/GMDprivateServer.git gdps
+          echo "GMDprivateServer cloned."
+
+      - name: Tunggu MySQL siap & import database (pakai data lama kalau ada)
+        run: |
+          for i in $(seq 1 30); do
+            mysqladmin ping -h127.0.0.1 -uroot --silent && break
+            echo "Nunggu MySQL... ($i)"
+            sleep 2
+          done
+
+          if [ -s data/database.sql ]; then
+            echo "Ketemu data/database.sql dari run sebelumnya -> restore (akun/level lama tetap ada)."
+            mysql -h127.0.0.1 -uroot geometrydash < data/database.sql
+          else
+            echo "Belum ada data/database.sql -> pakai database.sql bawaan GMDprivateServer (server baru/kosong)."
+            mysql -h127.0.0.1 -uroot geometrydash < gdps/database.sql
+          fi
+          echo "Database di-import."
+
+      - name: Tulis config/connection.php
+        run: |
+          cat > gdps/config/connection.php <<'EOF'
+          <?php
+          $servername = "127.0.0.1";
+          $port = 3306;
+          $username = "root";
+          $password = "";
+          $dbname = "geometrydash";
+          ?>
+          EOF
+
+      - name: Aktifin akun langsung (biar gak perlu aktivasi email)
+        run: |
+          php -r '
+          $f = "gdps/config/security.php";
+          $c = file_get_contents($f);
+          $c = str_replace("\$preactivateAccounts = false", "\$preactivateAccounts = true", $c);
+          file_put_contents($f, $c);
+          echo "security.php OK\n";
+          '
+
+      - name: Salin halaman upload musik custom + folder lagu
+        run: |
+          mkdir -p gdps/customsongs
+          cp extra-files/musicupload.php gdps/musicupload.php
+          chmod -R 777 gdps/customsongs
+          echo "UPLOAD_SECRET=${{ github.event.inputs.upload_secret }}" >> "$GITHUB_ENV"
+
+      - name: Nyalain server PHP (GDPS)
+        run: |
+          nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
+          sleep 2
+          curl -s -o /dev/null -w "HTTP status root: %{http_code}\n" http://127.0.0.1:8080/ || true
+
+      - name: Install cloudflared
+        run: |
+          curl -L -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Buka Cloudflare Quick Tunnel
+        env:
+          UPLOAD_SECRET: ${{ env.UPLOAD_SECRET }}
+        run: |
+          nohup cloudflared tunnel --url http://localhost:8080 --no-autoupdate > tunnel.log 2>&1 &
+          echo "Nunggu URL tunnel muncul..."
+          URL=""
+          for i in $(seq 1 30); do
+            if grep -q "trycloudflare.com" tunnel.log; then
+              URL=$(grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' tunnel.log | head -n1)
+              if [ -n "$URL" ]; then break; fi
+            fi
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Gagal dapat URL tunnel, isi log cloudflared:"
+            cat tunnel.log
+            exit 1
+          fi
+
+          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+
+          {
+            echo "## GDPS Server Kamu Sudah Online"
+            echo ""
+            echo "**Server URL (buat GDPS switcher / GDPS.ninja):**"
+            echo ""
+            echo "\`$URL\`"
+            echo ""
+            echo "**Website upload musik custom:**"
+            echo ""
+            echo "\`$URL/musicupload.php\`"
+            echo ""
+            echo "Kode rahasia upload musik: \`${{ github.event.inputs.upload_secret }}\`"
+            echo ""
+            echo "Database akan di-backup otomatis ke data/database.sql di repo ini tiap ~25 menit."
+            echo "Server ini otomatis mati setelah ~6 jam (batas job GitHub Actions)."
+            echo "Mau lanjut? Tinggal jalankan workflow ini lagi dari tab Actions — data lama bakal ke-restore."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "============================================="
+          echo " GDPS TUNNEL URL : $URL"
+          echo " UPLOAD MUSIK    : $URL/musicupload.php"
+          echo " UPLOAD SECRET   : ${{ github.event.inputs.upload_secret }}"
+          echo "============================================="
+
+      - name: Hidup selama 6 jam (keepalive + backup database berkala)
+        run: |
+          END=$((SECONDS + 21000))  # ~5 jam 50 menit, sisa waktu buat setup/shutdown
+          LAST_BACKUP=0
+          BACKUP_INTERVAL=1500  # backup tiap ~25 menit
+
+          backup_db() {
+            mysqldump -h127.0.0.1 -uroot geometrydash > data/database.sql 2>/dev/null || {
+              echo "mysqldump gagal, skip backup kali ini."
+              return
+            }
+            if ! git diff --quiet --exit-code -- data/database.sql; then
+              git add data/database.sql
+              git commit -q -m "chore: backup database GDPS [skip ci]"
+              ok=0
+              for i in 1 2 3; do
+                if git pull --rebase -q && git push -q; then
+                  ok=1
+                  break
+                fi
+                echo "Push gagal, retry ($i)..."
+                sleep 5
+              done
+              if [ "$ok" = "1" ]; then
+                echo "Database ke-backup & ke-push ke repo."
+              else
+                echo "Gagal push backup database setelah beberapa percobaan."
+              fi
+            else
+              echo "Database gak berubah sejak backup terakhir, skip commit."
+            fi
+          }
+
+          while [ $SECONDS -lt $END ]; do
+            if ! pgrep -f "php -S 0.0.0.0:8080" > /dev/null; then
+              echo "PHP server mati, restart..."
+              nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
+            fi
+            if ! pgrep -f "cloudflared tunnel" > /dev/null; then
+              echo "Tunnel mati, bikin tunnel baru (URL bakal ganti)..."
+              nohup cloudflared tunnel --url http://localhost:8080 --no-autoupdate > tunnel.log 2>&1 &
+            fi
+
+            if [ $((SECONDS - LAST_BACKUP)) -ge $BACKUP_INTERVAL ]; then
+              echo "Waktunya backup database ke repo..."
+              backup_db
+              LAST_BACKUP=$SECONDS
+            fi
+
+            echo "[$(date -u +%H:%M:%S) UTC] Server masih hidup. Sisa $(( (END - SECONDS) / 60 )) menit."
+            sleep 300
+          done
+
+          echo "Waktu 6 jam habis, backup database terakhir..."
+          backup_db
+          echo "Server dimatiin."
+
+      - name: Backup database final (jalan walau step di atas gagal/timeout/dibatalin)
+        if: always()
+        run: |
+          mkdir -p data
+          git config user.name "github-actions[bot]" 2>/dev/null || true
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com" 2>/dev/null || true
+
+          mysqldump -h127.0.0.1 -uroot geometrydash > data/database.sql 2>/dev/null || {
+            echo "MySQL service udah gak bisa diakses, skip backup final."
+            exit 0
+          }
+
+          if git diff --quiet --exit-code -- data/database.sql; then
+            echo "Gak ada perubahan database buat di-commit."
+            exit 0
+          fi
+
+          git add data/database.sql
+          git commit -q -m "chore: backup database GDPS (final) [skip ci]"
+          for i in 1 2 3; do
+            if git pull --rebase -q && git push -q; then
+              echo "Backup final ke-push ke repo."
+              exit 0
+            fi
+            echo "Push gagal, retry ($i)..."
+            sleep 5
+          done
+          echo "Gagal push backup final setelah beberapa percobaan."
+
+      - name: Upload log (buat debug kalau ada masalah)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdps-logs
+          path: |
+            php-server.log
+            tunnel.log
+          retention-days: 1
