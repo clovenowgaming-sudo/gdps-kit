@@ -8,6 +8,11 @@ name: GDPS 6 Hour Server (GMDPrivateServer + cloudflared)
 # data/database.sql di repo ini sendiri, dan di-commit+push otomatis.
 # Run berikutnya bakal mulai dari data/database.sql itu kalau ada,
 # jadi akun yang udah register gak ilang.
+#
+# FIX: php -S dijalanin dengan PHP_CLI_SERVER_WORKERS=4 biar bisa handle
+# beberapa request bareng (server bawaan PHP default-nya single-thread,
+# jadi homepage.php yang manggil balik endpoint GD lewat curl bakal
+# deadlock/ngegantung kalau gak dikasih worker > 1).
 
 on:
   workflow_dispatch:
@@ -116,9 +121,10 @@ jobs:
 
       - name: Nyalain server PHP (GDPS)
         run: |
-          nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
+          PHP_CLI_SERVER_WORKERS=4 nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
           sleep 2
           curl -s -o /dev/null -w "HTTP status root: %{http_code}\n" http://127.0.0.1:8080/ || true
+          curl -s -o /dev/null -w "HTTP status homepage.php: %{http_code}\n" http://127.0.0.1:8080/homepage.php || true
 
       - name: Install cloudflared
         run: |
@@ -215,7 +221,7 @@ jobs:
           while [ $SECONDS -lt $END ]; do
             if ! pgrep -f "php -S 0.0.0.0:8080" > /dev/null; then
               echo "PHP server mati, restart..."
-              nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
+              PHP_CLI_SERVER_WORKERS=4 nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
             fi
             if ! pgrep -f "cloudflared tunnel" > /dev/null; then
               echo "Tunnel mati, bikin tunnel baru (URL bakal ganti)..."
