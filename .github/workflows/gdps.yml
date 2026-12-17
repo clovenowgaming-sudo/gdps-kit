@@ -8,6 +8,9 @@ name: GDPS 6 Hour Server (GMDPrivateServer + ngrok)
 # lalu ambil token di https://dashboard.ngrok.com/get-started/your-authtoken
 # dan isi di kolom "ngrok_authtoken" pas Run workflow.
 #
+# Akun admin (admin / admin1) di-seed otomatis tiap server nyala, dan cuma
+# akun ini yang bisa rate (like) level dari homepage.php.
+#
 # FITUR: database MySQL (akun, level, dll) di-backup berkala ke
 # data/database.sql di repo ini sendiri, dan di-commit+push otomatis.
 # Run berikutnya bakal mulai dari data/database.sql itu kalau ada,
@@ -119,12 +122,24 @@ jobs:
           chmod -R 777 gdps/customsongs
           echo "UPLOAD_SECRET=${{ github.event.inputs.upload_secret }}" >> "$GITHUB_ENV"
 
-      - name: Nyalain server PHP (GDPS)
+      - name: Nyalain server PHP (GDPS) + seed akun admin (admin / admin1)
         run: |
           PHP_CLI_SERVER_WORKERS=4 nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
           sleep 2
           curl -s -o /dev/null -w "HTTP status root: %{http_code}\n" http://127.0.0.1:8080/ || true
           curl -s -o /dev/null -w "HTTP status homepage.php: %{http_code}\n" http://127.0.0.1:8080/homepage.php || true
+
+          echo "Seeding akun admin..."
+          curl -s -X POST http://127.0.0.1:8080/accounts/registerGJAccount.php \
+            --data-urlencode "secret=Wmfd2893gb7" \
+            --data-urlencode "userName=admin" \
+            --data-urlencode "password=admin1" \
+            --data-urlencode "email=admin@admin.local" \
+            --data-urlencode "gameVersion=22" \
+            --data-urlencode "binaryVersion=42" || true
+          echo ""
+          mysql -h127.0.0.1 -uroot geometrydash -e "UPDATE accounts SET isAdmin=1 WHERE userName='admin';" || true
+          echo "Akun admin (admin/admin1) siap (kalau belum ada sebelumnya)."
 
       - name: Install ngrok
         run: |
@@ -162,7 +177,7 @@ jobs:
             echo ""
             echo "\`$URL\`"
             echo ""
-            echo "**Homepage (login/register/rate level):**"
+            echo "**Homepage (login/register/rate level, admin: admin/admin1):**"
             echo ""
             echo "\`$URL/homepage.php\`"
             echo ""
@@ -182,6 +197,7 @@ jobs:
           echo " HOMEPAGE        : $URL/homepage.php"
           echo " UPLOAD MUSIK    : $URL/musicupload.php"
           echo " UPLOAD SECRET   : ${{ github.event.inputs.upload_secret }}"
+          echo " ADMIN LOGIN     : admin / admin1"
           echo "============================================="
 
       - name: Hidup selama 6 jam (keepalive + backup database berkala)

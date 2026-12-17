@@ -1,16 +1,16 @@
 <?php
 /**
- * Homepage GDPS - login/register, browse level, rate (like) level.
+ * Homepage GDPS - login/register, browse level, rate (like) level khusus admin.
  * Taro file ini di root folder GDPS (sejajar musicupload.php, getGJSongInfo.php, dll).
- * Pakai akun GD asli di server kamu sendiri (lewat endpoint accounts/*.php bawaan GMDprivateServer).
  */
 
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 session_start();
 
-const GD_SECRET = 'Wmfd2893gb7'; // secret standar protokol GD, dipakai GMDprivateServer
+const GD_SECRET = 'Wmfd2893gb7';
 const GAME_VERSION = 22;
 const BINARY_VERSION = 42;
+const ADMIN_USERNAME = 'admin'; // cuma akun ini yang boleh rate level
 
 function base_url() {
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
@@ -21,7 +21,6 @@ function base_url() {
     return "$scheme://$host";
 }
 
-// panggil endpoint GD lewat loopback (server yang sama, port 8080), lebih cepat dari lewat tunnel
 function gd_api($path, $params) {
     $ch = curl_init("http://127.0.0.1:8080/$path");
     curl_setopt_array($ch, [
@@ -47,6 +46,10 @@ function xorCipher($str, $key) {
 function makeGJP2($password) {
     $hash = sha1($password . 'mI29fmAnxgTs');
     return base64_encode(xorCipher($hash, '37526'));
+}
+
+function isAdminSession() {
+    return !empty($_SESSION['loggedIn']) && strcasecmp($_SESSION['username'], ADMIN_USERNAME) === 0;
 }
 
 $msg = '';
@@ -119,10 +122,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['do']) && $_POST['do']
     }
 }
 
-// ===== RATE (LIKE) LEVEL =====
+// ===== RATE (LIKE) LEVEL - KHUSUS ADMIN =====
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['do']) && $_POST['do'] === 'rate') {
-    if (empty($_SESSION['loggedIn'])) {
-        $msg = 'Harus login dulu buat ngerate level.'; $msgType = 'err';
+    if (!isAdminSession()) {
+        $msg = 'Cuma akun admin yang boleh ngerate level.'; $msgType = 'err';
     } else {
         $levelID = (int)($_POST['levelID'] ?? 0);
         [$res, $err] = gd_api('database/likeGJItem211.php', [
@@ -153,16 +156,11 @@ $dbErr = '';
 try {
     $db = new PDO("mysql:host=$servername;port=$port;dbname=$dbname", $username, $password);
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    try {
-        $stmt = $db->query("SELECT levels.ID, levels.name, levels.description, levels.downloads, levels.likes, users.userName
-                             FROM levels LEFT JOIN users ON levels.userID = users.extID
-                             ORDER BY levels.ID DESC LIMIT 30");
-        $levels = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    } catch (PDOException $e) {
-        // fallback kalau nama kolom beda di versi GMDprivateServer-nya
-        $stmt = $db->query("SELECT * FROM levels ORDER BY ID DESC LIMIT 30");
-        $levels = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    }
+    $stmt = $db->query("SELECT levelID, levelName, levelDesc, downloads, likes, userName
+                         FROM levels
+                         WHERE isDeleted = 0
+                         ORDER BY levelID DESC LIMIT 30");
+    $levels = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (PDOException $e) {
     $dbErr = $e->getMessage();
 }
@@ -176,7 +174,7 @@ try {
 <style>
   body { font-family: -apple-system, Arial, sans-serif; background:#111; color:#eee; max-width:720px; margin:0 auto; padding:16px; }
   h1 { color:#7bd3ff; font-size:24px; margin-bottom:4px; }
-  .sub { color:#999; font-size:13px; margin-bottom:20px; }
+  .sub { color:#999; font-size:13px; margin-bottom:20px; word-break:break-all; }
   nav a { color:#7bd3ff; margin-right:14px; text-decoration:none; font-size:14px; }
   nav { margin-bottom:20px; border-bottom:1px solid #333; padding-bottom:12px; }
   input, button { font-size:15px; padding:10px; border-radius:8px; border:1px solid #444; background:#1c1c1c; color:#eee; width:100%; box-sizing:border-box; margin-top:6px;}
@@ -192,9 +190,9 @@ try {
   .grid2 { display:flex; gap:10px; flex-wrap:wrap; }
   .grid2 > div { flex:1; min-width:220px; }
   .rate-form { display:flex; gap:6px; margin-top:8px; }
-  .rate-form input { width:70px; margin:0; }
   .rate-form button { margin:0; width:auto; padding:8px 14px; }
   .badge { background:#2d6cdf; color:#fff; font-size:11px; padding:2px 8px; border-radius:20px; }
+  .badge-admin { background:#e8a33d; color:#111; }
 </style>
 </head>
 <body>
@@ -205,7 +203,9 @@ try {
   <a href="homepage.php">Home</a>
   <a href="musicupload.php">Upload Musik</a>
   <?php if (!empty($_SESSION['loggedIn'])): ?>
-    <span class="badge"><?php echo htmlspecialchars($_SESSION['username']); ?></span>
+    <span class="badge <?php echo isAdminSession() ? 'badge-admin' : ''; ?>">
+      <?php echo htmlspecialchars($_SESSION['username']); ?><?php echo isAdminSession() ? ' (admin)' : ''; ?>
+    </span>
     <a href="?logout=1">Logout</a>
   <?php endif; ?>
 </nav>
@@ -244,23 +244,27 @@ try {
 <?php elseif (!$levels): ?>
   <p class="meta">Belum ada level yang dipublish di server ini.</p>
 <?php else: foreach ($levels as $lv):
-  $id = $lv['ID'] ?? $lv['levelID'] ?? 0;
-  $name = $lv['name'] ?? 'Untitled';
-  $desc = $lv['description'] ?? '';
+  $id = $lv['levelID'];
+  $name = $lv['levelName'] !== '' ? $lv['levelName'] : 'Untitled';
+  $descRaw = $lv['levelDesc'] ?? '';
+  $desc = base64_decode($descRaw, true);
+  if ($desc === false) $desc = $descRaw;
   $downloads = $lv['downloads'] ?? '0';
   $likes = $lv['likes'] ?? '0';
-  $author = $lv['userName'] ?? 'Unknown';
+  $author = $lv['userName'] !== '' ? $lv['userName'] : 'Unknown';
 ?>
   <div class="lvl">
-    <b>#<?php echo htmlspecialchars($id); ?> - <?php echo htmlspecialchars($name); ?></b>
+    <b>#<?php echo (int)$id; ?> - <?php echo htmlspecialchars($name); ?></b>
     <div class="meta">by <?php echo htmlspecialchars($author); ?> &middot; ⬇ <?php echo htmlspecialchars($downloads); ?> &middot; 👍 <?php echo htmlspecialchars($likes); ?></div>
-    <?php if ($desc): ?><div class="meta"><?php echo htmlspecialchars(base64_decode($desc) !== false ? @base64_decode($desc) : $desc); ?></div><?php endif; ?>
-    <?php if (!empty($_SESSION['loggedIn'])): ?>
+    <?php if ($desc): ?><div class="meta"><?php echo htmlspecialchars(mb_substr($desc, 0, 150)); ?></div><?php endif; ?>
+    <?php if (isAdminSession()): ?>
     <form method="post" class="rate-form">
       <input type="hidden" name="do" value="rate">
       <input type="hidden" name="levelID" value="<?php echo (int)$id; ?>">
       <button type="submit">👍 Rate level ini</button>
     </form>
+    <?php elseif (!empty($_SESSION['loggedIn'])): ?>
+      <div class="meta">Cuma admin yang bisa rate level.</div>
     <?php endif; ?>
   </div>
 <?php endforeach; endif; ?>
