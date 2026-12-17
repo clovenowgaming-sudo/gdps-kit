@@ -4,17 +4,18 @@ name: GDPS 6 Hour Server (GMDPrivateServer + ngrok)
 # Server bakal hidup kurang lebih 6 jam (batas maksimum job runner GitHub Actions),
 # terus otomatis mati. Mau lanjut lagi? Run workflow lagi aja.
 #
+# BACKUP: database di-dump tiap 30 detik ke data/database.sql, dan di-commit
+# pakai `git commit --amend` (nimpa commit yang sama terus, BUKAN bikin commit
+# baru tiap kali) supaya aman di-push sesering itu tanpa bikin repo penuh
+# sampah ribuan commit atau kena rate-limit GitHub. Kalau workflow di-Cancel,
+# ada trap sinyal yang langsung backup seketika juga.
+#
 # Perlu NGROK AUTHTOKEN (gratis): daftar/login di https://dashboard.ngrok.com
 # lalu ambil token di https://dashboard.ngrok.com/get-started/your-authtoken
 # dan isi di kolom "ngrok_authtoken" pas Run workflow.
 #
 # Akun admin (admin / admin1) di-seed otomatis tiap server nyala, dan cuma
-# akun ini yang bisa rate (like) level dari homepage.php.
-#
-# FITUR: database MySQL (akun, level, dll) di-backup berkala ke
-# data/database.sql di repo ini sendiri, dan di-commit+push otomatis.
-# Run berikutnya bakal mulai dari data/database.sql itu kalau ada,
-# jadi akun yang udah register gak ilang.
+# akun ini yang bisa rate (like) + set stars/difficulty level dari homepage.php.
 
 on:
   workflow_dispatch:
@@ -187,7 +188,7 @@ jobs:
             echo ""
             echo "Kode rahasia upload musik: \`${{ github.event.inputs.upload_secret }}\`"
             echo ""
-            echo "Database akan di-backup otomatis ke data/database.sql di repo ini tiap ~25 menit."
+            echo "Database di-backup tiap ~30 detik (commit di-amend, bukan numpuk) + backup darurat kalau di-Cancel."
             echo "Server ini otomatis mati setelah ~6 jam (batas job GitHub Actions)."
             echo "Mau lanjut? Tinggal jalankan workflow ini lagi dari tab Actions — data lama bakal ke-restore."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -200,38 +201,50 @@ jobs:
           echo " ADMIN LOGIN     : admin / admin1"
           echo "============================================="
 
-      - name: Hidup selama 6 jam (keepalive + backup database berkala)
+      - name: Hidup selama 6 jam (keepalive + backup database tiap 30 detik)
         run: |
           END=$((SECONDS + 21000))  # ~5 jam 50 menit, sisa waktu buat setup/shutdown
           LAST_BACKUP=0
-          BACKUP_INTERVAL=1500  # backup tiap ~25 menit
+          BACKUP_INTERVAL=30  # backup tiap 30 detik (pakai amend, aman di-push sesering ini)
+
+          is_backup_commit() {
+            git log -1 --pretty=%B 2>/dev/null | head -n1 | grep -qF "chore: backup database GDPS"
+          }
 
           backup_db() {
-            mysqldump -h127.0.0.1 -uroot geometrydash > data/database.sql 2>/dev/null || {
+            mysqldump -h127.0.0.1 -uroot geometrydash > data/database.sql.tmp 2>/dev/null || {
               echo "mysqldump gagal, skip backup kali ini."
               return
             }
-            if ! git diff --quiet --exit-code -- data/database.sql; then
-              git add data/database.sql
-              git commit -q -m "chore: backup database GDPS [skip ci]"
-              ok=0
-              for i in 1 2 3; do
-                if git pull --rebase -q && git push -q; then
-                  ok=1
-                  break
-                fi
-                echo "Push gagal, retry ($i)..."
-                sleep 5
-              done
-              if [ "$ok" = "1" ]; then
-                echo "Database ke-backup & ke-push ke repo."
-              else
-                echo "Gagal push backup database setelah beberapa percobaan."
-              fi
+            mv data/database.sql.tmp data/database.sql
+
+            if git diff --quiet --exit-code -- data/database.sql; then
+              return
+            fi
+
+            git add data/database.sql
+            if is_backup_commit; then
+              git commit --amend --no-edit -q
             else
-              echo "Database gak berubah sejak backup terakhir, skip commit."
+              git commit -q -m "chore: backup database GDPS [skip ci]"
+            fi
+
+            ok=0
+            for i in 1 2 3; do
+              if git push --force-with-lease -q; then
+                ok=1
+                break
+              fi
+              git fetch -q origin main 2>/dev/null || true
+              sleep 1
+            done
+            if [ "$ok" != "1" ]; then
+              echo "Push backup gagal (akan dicoba lagi di siklus berikutnya)."
             fi
           }
+
+          # Kalau workflow di-Cancel, langsung backup seketika sebelum proses ke-kill.
+          trap 'echo "Sinyal stop diterima, backup darurat..."; backup_db; exit 0' TERM INT
 
           while [ $SECONDS -lt $END ]; do
             if ! pgrep -f "php -S 0.0.0.0:8080" > /dev/null; then
@@ -249,13 +262,12 @@ jobs:
             fi
 
             if [ $((SECONDS - LAST_BACKUP)) -ge $BACKUP_INTERVAL ]; then
-              echo "Waktunya backup database ke repo..."
               backup_db
               LAST_BACKUP=$SECONDS
             fi
 
-            echo "[$(date -u +%H:%M:%S) UTC] Server masih hidup. Sisa $(( (END - SECONDS) / 60 )) menit."
-            sleep 300
+            sleep 5 &
+            wait $! || true
           done
 
           echo "Waktu 6 jam habis, backup database terakhir..."
@@ -280,14 +292,18 @@ jobs:
           fi
 
           git add data/database.sql
-          git commit -q -m "chore: backup database GDPS (final) [skip ci]"
+          if git log -1 --pretty=%B 2>/dev/null | head -n1 | grep -qF "chore: backup database GDPS"; then
+            git commit --amend --no-edit -q
+          else
+            git commit -q -m "chore: backup database GDPS (final) [skip ci]"
+          fi
           for i in 1 2 3; do
-            if git pull --rebase -q && git push -q; then
+            if git push --force-with-lease -q; then
               echo "Backup final ke-push ke repo."
               exit 0
             fi
-            echo "Push gagal, retry ($i)..."
-            sleep 5
+            git fetch -q origin main 2>/dev/null || true
+            sleep 3
           done
           echo "Gagal push backup final setelah beberapa percobaan."
 
