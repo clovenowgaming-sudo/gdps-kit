@@ -1,22 +1,24 @@
-name: GDPS 6 Hour Server (GMDPrivateServer + cloudflared)
+name: GDPS 6 Hour Server (GMDPrivateServer + ngrok)
 
 # Jalanin manual dari tab "Actions" -> pilih workflow ini -> "Run workflow".
 # Server bakal hidup kurang lebih 6 jam (batas maksimum job runner GitHub Actions),
 # terus otomatis mati. Mau lanjut lagi? Run workflow lagi aja.
 #
-# FITUR BARU: database MySQL (akun, level, dll) di-backup berkala ke
+# Perlu NGROK AUTHTOKEN (gratis): daftar/login di https://dashboard.ngrok.com
+# lalu ambil token di https://dashboard.ngrok.com/get-started/your-authtoken
+# dan isi di kolom "ngrok_authtoken" pas Run workflow.
+#
+# FITUR: database MySQL (akun, level, dll) di-backup berkala ke
 # data/database.sql di repo ini sendiri, dan di-commit+push otomatis.
 # Run berikutnya bakal mulai dari data/database.sql itu kalau ada,
 # jadi akun yang udah register gak ilang.
-#
-# FIX: php -S dijalanin dengan PHP_CLI_SERVER_WORKERS=4 biar bisa handle
-# beberapa request bareng (server bawaan PHP default-nya single-thread,
-# jadi homepage.php yang manggil balik endpoint GD lewat curl bakal
-# deadlock/ngegantung kalau gak dikasih worker > 1).
 
 on:
   workflow_dispatch:
     inputs:
+      ngrok_authtoken:
+        description: "Authtoken ngrok kamu (wajib, ambil gratis di dashboard.ngrok.com)"
+        required: true
       upload_secret:
         description: "Kode rahasia buat halaman upload musik (boleh dikosongin = pakai default 'ganti-aku')"
         required: false
@@ -25,12 +27,10 @@ on:
 permissions:
   contents: write
 
-# Biar gak ada 2 run bareng rebutan nulis data/database.sql ke repo yang sama.
 concurrency:
   group: gdps-database
   cancel-in-progress: false
 
-# Hard cap di GitHub Actions itu 360 menit (6 jam) buat runner publik/standar.
 jobs:
   gdps:
     runs-on: ubuntu-latest
@@ -126,30 +126,29 @@ jobs:
           curl -s -o /dev/null -w "HTTP status root: %{http_code}\n" http://127.0.0.1:8080/ || true
           curl -s -o /dev/null -w "HTTP status homepage.php: %{http_code}\n" http://127.0.0.1:8080/homepage.php || true
 
-      - name: Install cloudflared
+      - name: Install ngrok
         run: |
-          curl -L -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/cloudflared
-          cloudflared --version
+          curl -Lo ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+          tar xvzf ngrok.tgz
+          sudo mv ngrok /usr/local/bin/ngrok
+          ngrok config add-authtoken "${{ github.event.inputs.ngrok_authtoken }}"
+          ngrok version
 
-      - name: Buka Cloudflare Quick Tunnel
+      - name: Buka ngrok Tunnel
         env:
           UPLOAD_SECRET: ${{ env.UPLOAD_SECRET }}
         run: |
-          nohup cloudflared tunnel --url http://localhost:8080 --no-autoupdate > tunnel.log 2>&1 &
+          nohup ngrok http 8080 --log=stdout > tunnel.log 2>&1 &
           echo "Nunggu URL tunnel muncul..."
           URL=""
           for i in $(seq 1 30); do
-            if grep -q "trycloudflare.com" tunnel.log; then
-              URL=$(grep -o 'https://[a-zA-Z0-9.-]*\.trycloudflare\.com' tunnel.log | head -n1)
-              if [ -n "$URL" ]; then break; fi
-            fi
+            URL=$(curl -s http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -o '"public_url":"https:[^"]*"' | head -n1 | sed 's/"public_url":"//;s/"//')
+            if [ -n "$URL" ]; then break; fi
             sleep 2
           done
 
           if [ -z "$URL" ]; then
-            echo "Gagal dapat URL tunnel, isi log cloudflared:"
+            echo "Gagal dapat URL tunnel, isi log ngrok:"
             cat tunnel.log
             exit 1
           fi
@@ -157,7 +156,7 @@ jobs:
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
 
           {
-            echo "## GDPS Server Kamu Sudah Online"
+            echo "## GDPS Server Kamu Sudah Online (ngrok)"
             echo ""
             echo "**Server URL (buat GDPS switcher / GDPS.ninja):**"
             echo ""
@@ -223,9 +222,14 @@ jobs:
               echo "PHP server mati, restart..."
               PHP_CLI_SERVER_WORKERS=4 nohup php -S 0.0.0.0:8080 -t gdps > php-server.log 2>&1 &
             fi
-            if ! pgrep -f "cloudflared tunnel" > /dev/null; then
-              echo "Tunnel mati, bikin tunnel baru (URL bakal ganti)..."
-              nohup cloudflared tunnel --url http://localhost:8080 --no-autoupdate > tunnel.log 2>&1 &
+            if ! pgrep -f "ngrok http" > /dev/null; then
+              echo "Tunnel ngrok mati, bikin tunnel baru (URL bakal ganti)..."
+              nohup ngrok http 8080 --log=stdout > tunnel.log 2>&1 &
+              sleep 5
+              NEWURL=$(curl -s http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -o '"public_url":"https:[^"]*"' | head -n1 | sed 's/"public_url":"//;s/"//')
+              if [ -n "$NEWURL" ]; then
+                echo "URL BARU setelah restart: $NEWURL (link lama udah mati, pakai yang ini)"
+              fi
             fi
 
             if [ $((SECONDS - LAST_BACKUP)) -ge $BACKUP_INTERVAL ]; then
